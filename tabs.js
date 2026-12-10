@@ -1,7 +1,11 @@
 /* Attendance & Referees tabs.
    Past seasons: static snapshots in data/<season>.json (built with scripts/scrape.py).
-   Current season (E2026): snapshot + live top-up — on every load/refresh the browser asks the
-   Euroleague games feed which games are finished and fetches any boxscore missing from the snapshot. */
+   Current season (E2026): snapshot + live top-up — on every load/refresh the browser reads the
+   Euroleague v2 games feed, which already carries attendance ("audience") and referees for every
+   finished game, so missing games are filled in from that single request. Per-game boxscores are
+   only used as a fallback when the v2 feed can't be read, and then gently: live.euroleague.net
+   rate-limits (Cloudflare error 1015 / HTTP 429, which the browser reports as a CORS error) after a
+   burst of requests, which used to drop a random 2–80% of the new games. */
 (function () {
   'use strict';
 
@@ -40,6 +44,14 @@
   /* ── DATA ── */
   async function fetchJson(url) { const r = await fetch(url); if (!r.ok) throw new Error(url + ' → ' + r.status); return r.json(); }
 
+  // 'PUKL,SASA' / 'OBRKNEZEVIC, UROS ' -> 'PUKL, SASA' / 'OBRKNEZEVIC, UROS' (same form as the snapshots)
+  const normRef = n => String(n || '').trim().replace(/\s*,\s*/g, ', ').replace(/\s+/g, ' ');
+  function feedRefs(g) {
+    const out = [1, 2, 3, 4].map(i => g['referee' + i] && normRef(g['referee' + i].name)).filter(Boolean);
+    while (out.length < 3) out.push('');
+    return out.slice(0, 3);
+  }
+
   function parseRefs(raw) {
     const p = String(raw || '').split(',').map(x => x.trim()).filter(x => x && x !== 'N/D' && x !== 'N/A'), out = [];
     for (let i = 0; i < p.length; i += 2) out.push(p.slice(i, i + 2).join(', '));
@@ -56,7 +68,8 @@
         const h = g.local && g.local.club, a = g.road && g.road.club;
         if (!h || !a || h.isVirtual || a.isVirtual) continue;
         out.push({ code:g.gameCode, phase:g.phaseType.code, round:g.round, date:String(g.utcDate || g.date).slice(0, 10),
-                   hc:h.code, hn:h.name, ac:a.code, an:a.name, hs:g.local.score, as:g.road.score, played:!!g.played });
+                   hc:h.code, hn:h.name, ac:a.code, an:a.name, hs:g.local.score, as:g.road.score, played:!!g.played,
+                   fromFeed:'audience' in g, att:(parseInt(g.audience, 10) || null), refs:feedRefs(g) });
       }
       return out;
     } catch (e) {
@@ -77,30 +90,40 @@
     }
   }
 
+  const sleep = ms => new Promise(res => setTimeout(res, ms));
+
   async function topUp(data) {
     const feed = await listPlayed(data.season);
-    const have = new Set(data.games.map(r => r[C.code]));
+    const byCode = new Map(data.games.map(r => [r[C.code], r]));
     const todo = [];
+    let added = 0, failed = 0;
     for (const g of feed) {
       if (!data.teams[g.hc]) data.teams[g.hc] = titleCase(g.hn);
       if (!data.teams[g.ac]) data.teams[g.ac] = titleCase(g.an);
-      if (g.played && !have.has(g.code)) todo.push(g);
+      if (!g.played) continue;
+      const row = byCode.get(g.code);
+      if (g.fromFeed) {
+        // Attendance and referees come with the feed: no extra request needed.
+        if (row) { if (row[C.att] == null && g.att) row[C.att] = g.att; continue; }   // late-published figure
+        const r = [g.code, g.phase, g.round, g.date, g.hc, g.ac, g.hs, g.as, g.att, g.refs[0], g.refs[1], g.refs[2]];
+        data.games.push(r); byCode.set(g.code, r); added++;
+      } else if (!row) todo.push(g);
     }
-    let added = 0, failed = 0, i = 0;
-    async function worker() {
-      while (i < todo.length) {
-        const g = todo[i++];
-        try {
-          const b = await fetchJson(BOX_URL(data.season, g.code));
-          if (b.Live) continue;                                 // still in progress
-          const att = parseInt(String(b.Attendance || '0').replace(/\D/g, ''), 10) || null;
-          const r = parseRefs(b.Referees);
-          data.games.push([g.code, g.phase, g.round, g.date, g.hc, g.ac, g.hs, g.as, att, r[0], r[1], r[2]]);
-          added++;
-        } catch (e) { failed++; }
-      }
+    // Fallback only (v1 XML feed has no attendance): fetch boxscores one at a time with a short
+    // pause, and stop at the first failure — once Cloudflare starts rate-limiting, every further
+    // request fails too and only extends the block.
+    for (let i = 0; i < todo.length; i++) {
+      const g = todo[i];
+      try {
+        const b = await fetchJson(BOX_URL(data.season, g.code));
+        if (b.Live) continue;                                   // still in progress
+        const att = parseInt(String(b.Attendance || '0').replace(/\D/g, ''), 10) || null;
+        const r = parseRefs(b.Referees);
+        data.games.push([g.code, g.phase, g.round, g.date, g.hc, g.ac, g.hs, g.as, att, r[0], r[1], r[2]]);
+        added++;
+        await sleep(250);
+      } catch (e) { failed = todo.length - i; break; }
     }
-    await Promise.all([worker(), worker(), worker(), worker(), worker()]);
     data.games.sort((a, b) => a[C.code] - b[C.code]);
     data.live = { added, failed, at: new Date() };
   }
@@ -137,7 +160,7 @@
     if (data.season !== CURRENT) return '';
     let h = '';
     if (data.liveError) h += '<div class="warn-box">Could not reach the live Euroleague feed (' + esc(data.liveError) + '). Showing the last saved snapshot — try Refresh.</div>';
-    else if (data.live && data.live.failed) h += '<div class="warn-box">' + data.live.failed + ' recent game(s) could not be loaded yet — try Refresh in a moment.</div>';
+    else if (data.live && data.live.failed) h += '<div class="warn-box">' + data.live.failed + ' recent game(s) could not be loaded yet (the Euroleague boxscore server is limiting requests) — try Refresh in a few minutes.</div>';
     return h;
   }
   function inPhase(r) {

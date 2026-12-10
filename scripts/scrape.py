@@ -5,7 +5,8 @@ Existing games are kept; only finished games missing from the file are fetched.
 The website tops up the current season live in the browser, so this only needs to be
 re-run occasionally to keep the snapshot fresh.
 
-Sources: seasons 2007-08 onwards use the Boxscore API; 2000-01 .. 2006-07 are not in that API,
+Sources: seasons 2007-08 onwards use the attendance/referee fields of the v2 games feed (the
+per-game Boxscore API is only a fallback — it is rate-limited by Cloudflare); 2000-01 .. 2006-07 are not in that API,
 so they use the v1 /games endpoint (audience + referees). Some old seasons list four officials.
 Requires: pip install requests
 """
@@ -45,7 +46,17 @@ def clean_refs(names, keep=4):
     return (out + [""] * keep)[:max(keep, 3)] if len(out) <= 3 else out[:keep]
 
 
+def from_feed(season, g):
+    """The v2 games feed already carries attendance ('audience') and referee1..4 — no extra request."""
+    names = [(g.get(f"referee{i}") or {}).get("name") or "" for i in (1, 2, 3, 4)]
+    refs = clean_refs(names, keep=3)[:3]
+    a = g.get("audience")
+    return (int(a) if a and int(a) > 0 else None), refs
+
+
 def modern(season, g):
+    if "audience" in g and g.get("referee1"):
+        return from_feed(season, g)
     b = get("https://live.euroleague.net/api/Boxscore", {"gamecode": g["gameCode"], "seasoncode": season})
     if not b or b.get("Live"):
         return None
